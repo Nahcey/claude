@@ -20,27 +20,98 @@ Termux (git push)
 pkg update && pkg upgrade -y
 pkg install -y nodejs git curl jq python
 pip install awscli
-
-# IAM 사용자 자격증명 설정 (한 번)
-aws configure
-#   AWS Access Key ID:     ...
-#   AWS Secret Access Key: ...
-#   Default region name:   ap-northeast-2
-#   Default output format: json
 ```
 
 > Termux 는 `git push` + 운영 스크립트만 실행함. `sam` / `cdk` / `docker` 는 필요 없음.
 
-### GitHub Secrets (한 번 설정)
+---
 
-저장소 Settings → Secrets and variables → Actions:
+## 0-A. 자격증명 — 배포와 운영 스크립트는 따로
 
-| Secret 이름             | 설명                  |
-|-------------------------|----------------------|
-| `AWS_ACCESS_KEY_ID`     | IAM 사용자 액세스 키 |
-| `AWS_SECRET_ACCESS_KEY` | IAM 사용자 시크릿 키 |
+| 용도 | 실행 위치 | 자격증명 |
+|------|----------|----------|
+| 배포 (sam deploy · s3 sync · CloudFront 무효화) | GitHub Actions | **OIDC** — IAM role `sikchung-gha-deploy` 의 임시 자격증명. 저장된 키 없음 |
+| 운영 스크립트 (`scripts/*.sh`) | AWS CloudShell 또는 Termux | 스크립트를 **실행하는 기기의** 자격증명 |
 
-IAM 사용자에는 CloudFormation·S3·Lambda·API Gateway·DynamoDB·Cognito·IAM·CloudFront 권한이 필요함 (개발 단계에서는 `AdministratorAccess` 도 가능).
+> OIDC 는 GitHub 이 Actions 러너에 발급한 토큰으로 role 을 맡는 방식이라 **러너 안에서만** 동작한다.
+> Termux(휴대폰)에는 그런 토큰 발급자가 없으므로, 운영 스크립트는 OIDC 를 쓸 수 없고 별도 자격증명이 필요하다.
+> "키 없이" 는 **GitHub 에 키를 저장하지 않는다**는 뜻이다.
+
+### 배포용 OIDC 설정 (최초 1회)
+
+1. IAM 관리 권한이 있는 환경(AWS CloudShell 권장)에서 부트스트랩 실행:
+   ```bash
+   bash sikchung/scripts/bootstrap-oidc.sh
+   ```
+   OIDC provider · role `sikchung-gha-deploy` · 배포 권한 정책을 만들고(멱등) 마지막에 role ARN 을 출력한다.
+2. GitHub 저장소 Settings → Secrets and variables → Actions → **Variables** 탭:
+
+   | Variable 이름 | 값 |
+   |---------------|----|
+   | `AWS_DEPLOY_ROLE_ARN` | 1번에서 출력된 role ARN |
+
+3. role 의 trust 는 `repo:Nahcey/claude:ref:refs/heads/main` 으로 고정 → **main 브랜치에서 돈 워크플로만** role 을 맡을 수 있다 (PR·다른 브랜치 불가).
+4. 예전 방식의 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` **Secrets 는 더 이상 쓰지 않는다**. 남아 있다면 Secrets 에서 삭제하고, 해당 IAM 액세스 키도 비활성화·삭제.
+
+### 운영 스크립트용 자격증명
+
+**방법 1 — AWS CloudShell (권장, 저장 키 없음)**
+
+AWS 콘솔(서울 리전) 상단 `>_` 아이콘. 콘솔 로그인 권한을 그대로 쓰므로 액세스 키가 필요 없다.
+AWS CLI v2 · jq · git 이 기본 설치되어 있고, 홈 디렉터리는 세션이 끝나도 유지된다.
+
+```bash
+# 최초 1회
+git clone https://github.com/Nahcey/claude.git
+# 이후
+cd ~/claude && git pull
+cd sikchung && bash scripts/list-users.sh
+```
+
+> 스크립트 첫 줄(shebang)이 Termux 경로라 `./scripts/xxx.sh` 로는 안 돈다. 반드시 `bash scripts/xxx.sh` 로 실행.
+
+**방법 2 — Termux + 운영 전용 IAM 사용자 (최소 권한)**
+
+휴대폰에 장기 키를 둬야 하므로 **관리자(AdministratorAccess) 키는 두지 않는다.**
+운영 전용 IAM 사용자(예: `sikchung-ops`)를 만들어 아래 정책만 붙이고, 그 키로 `aws configure`
+(region `ap-northeast-2`, output `json`). `<ACCOUNT_ID>` 는 12자리 계정 번호로 치환.
+
+조회만 할 거면(`list-users.sh`) `StackOutputs` · `CognitoRead` · `DynamoRead` 세 블록만 붙이면 된다.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Sid": "StackOutputs", "Effect": "Allow",
+      "Action": "cloudformation:DescribeStacks",
+      "Resource": "arn:aws:cloudformation:ap-northeast-2:<ACCOUNT_ID>:stack/sikchung/*" },
+    { "Sid": "CognitoRead", "Effect": "Allow",
+      "Action": ["cognito-idp:ListUsers", "cognito-idp:ListUsersInGroup",
+                 "cognito-idp:AdminGetUser", "cognito-idp:AdminListGroupsForUser"],
+      "Resource": "arn:aws:cognito-idp:ap-northeast-2:<ACCOUNT_ID>:userpool/*" },
+    { "Sid": "CognitoWrite", "Effect": "Allow",
+      "Action": ["cognito-idp:AdminCreateUser", "cognito-idp:AdminDeleteUser",
+                 "cognito-idp:AdminAddUserToGroup", "cognito-idp:AdminRemoveUserFromGroup",
+                 "cognito-idp:AdminSetUserPassword"],
+      "Resource": "arn:aws:cognito-idp:ap-northeast-2:<ACCOUNT_ID>:userpool/*" },
+    { "Sid": "DynamoRead", "Effect": "Allow",
+      "Action": ["dynamodb:Query", "dynamodb:GetItem", "dynamodb:DescribeTable"],
+      "Resource": "arn:aws:dynamodb:ap-northeast-2:<ACCOUNT_ID>:table/SikchungData" },
+    { "Sid": "DynamoWrite", "Effect": "Allow",
+      "Action": ["dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"],
+      "Resource": "arn:aws:dynamodb:ap-northeast-2:<ACCOUNT_ID>:table/SikchungData" },
+    { "Sid": "LogsList", "Effect": "Allow",
+      "Action": "logs:DescribeLogGroups", "Resource": "*" },
+    { "Sid": "LogsRead", "Effect": "Allow",
+      "Action": ["logs:FilterLogEvents", "logs:GetLogEvents", "logs:StartLiveTail"],
+      "Resource": "arn:aws:logs:ap-northeast-2:<ACCOUNT_ID>:log-group:/aws/lambda/sikchung-*" }
+  ]
+}
+```
+
+> `bootstrap-oidc.sh` 는 IAM role 을 만드는 스크립트라 이 정책으로는 실행 불가 — CloudShell(방법 1)에서 실행.
+
+자격증명 문제가 있으면 스크립트가 시작 시 `aws sts get-caller-identity` 로 점검해 **AWS 원문 오류와 원인별 안내**를 출력하고 멈춘다 (아래 트러블슈팅 표 참고).
 
 ---
 
@@ -50,7 +121,8 @@ IAM 사용자에는 CloudFormation·S3·Lambda·API Gateway·DynamoDB·Cognito·
 git push origin main   # 또는 PR 머지
 ```
 
-GitHub → Actions 탭의 **"Deploy Sikchung Backend"** 워크플로우 진행 확인.
+GitHub → Actions 탭의 **"Deploy Sikchung Backend (OIDC + single ECR repo)"** 워크플로우 진행 확인.
+(`sikchung/backend` · `infra` · `frontend` 또는 워크플로우 파일이 바뀐 push 에서만 자동 실행. 그 외엔 Actions 탭에서 수동 실행(workflow_dispatch).)
 
 **예상 소요 시간**
 - SAM build/deploy: 3~5 분
@@ -190,19 +262,28 @@ sikchung/
 ├── infra/
 │   ├── template.yaml        SAM 템플릿 (Cognito · API GW · Lambda · DDB · S3 · CloudFront)
 │   └── samconfig.toml
-├── scripts/                 Termux 운영 스크립트
-│   ├── _lib.sh                  공통 라이브러리 (source 전용)
-│   ├── create-admin.sh         admin 생성 (username 기반)
-│   ├── batch-create-members.sh 분대원 12명 일괄 생성
-│   ├── create-user.sh          단건 사용자 생성
-│   ├── set-role.sh             권한 부여/회수 (admin/leader/member)
-│   ├── reset-password.sh       비밀번호 강제 재설정
-│   ├── delete-user.sh          사용자 삭제
-│   ├── list-users.sh           그룹별+무소속 목록
-│   ├── logs.sh                 Lambda 로그 tail
-│   └── check-deployment.sh     배포 헬스체크
+├── scripts/                 운영 스크립트 (Termux / CloudShell, "0-A. 자격증명" 참고)
+│   ├── _lib.sh                    공통 라이브러리 (source 전용, 자격증명 사전 점검 포함)
+│   ├── bootstrap-oidc.sh          배포용 OIDC provider + role 생성 (최초 1회, IAM 권한 필요)
+│   ├── create-admin.sh            admin 생성 (username 기반)
+│   ├── batch-create-members.sh    분대원 12명 일괄 생성
+│   ├── create-user.sh             단건 사용자 생성
+│   ├── set-role.sh                권한 부여/회수 (admin/leader/member)
+│   ├── set-group.sh               라인(그룹 A~E) 변경
+│   ├── promote.sh                 기수 승급 (빈 라인 발생 시 아래 라인 한 칸씩 위로)
+│   ├── migrate-groups.sh          라인 일괄 설정 (일회성 마이그레이션 — 덮어씀)
+│   ├── set-schedule-mode.sh       일정 모드(normal|summer) 조회/변경
+│   ├── reset-password.sh          비밀번호 강제 재설정
+│   ├── batch-reissue-temppass.sh  임시 비번 일괄 재발급
+│   ├── batch-reset-expired.sh     임시 비번 만료 계정 일괄 복구
+│   ├── delete-user.sh             사용자 삭제
+│   ├── list-users.sh              권한별+무소속 목록 (아이디/이름/라인/sub)
+│   ├── logs.sh                    Lambda 로그 tail
+│   └── check-deployment.sh        배포 헬스체크
 └── README.md
-.github/workflows/deploy.yml  CI/CD
+.github/workflows/
+├── deploy-backend.yml        CI/CD (OIDC, 단일 ECR repo)
+└── cleanup-ecr.yml           옛 함수별 ECR repo 1개 수동 삭제 (workflow_dispatch)
 ```
 
 ---
@@ -218,7 +299,13 @@ sikchung/
 | Lambda 에러 | `bash scripts/logs.sh <함수명>` 으로 실시간 로그 확인. |
 | 임시 비밀번호 거부 | Cognito 정책 8자+ · 대소문자+숫자+특수문자 미충족. |
 | 401 만 반복 | 토큰 만료 (auth.js 가 자동 재발급 시도하지만 refresh 도 만료된 경우 재로그인 필요). |
-| `aws` 명령 not found | `pip install awscli` 후 `aws configure`. |
+| `aws` 명령 not found | `pip install awscli`. 자격증명은 "0-A. 자격증명" 참고. |
+| `AWS 자격증명 확인 실패` + `InvalidClientTokenId` / `security token ... invalid` | Termux 에 저장된 키가 무효(삭제·비활성화). CloudShell 에서 실행하거나, 운영 전용 IAM 사용자 키 재발급 후 `aws configure`. |
+| `AWS 자격증명 확인 실패` + `Unable to locate credentials` | 자격증명 미설정. 위와 동일. |
+| `스택 'sikchung' ... 조회 실패` + `does not exist` | 스택 이름/리전 불일치. `STACK_NAME=<이름> bash scripts/...` |
+| `스택 'sikchung' ... 조회 실패` + `AccessDenied` | 해당 자격증명에 권한 부족. "0-A" 의 운영 정책 확인. |
+| `logs.sh` 에서 `Invalid choice: 'tail'` | `aws logs tail` 은 AWS CLI v2 명령. pip 로 설치한 v1 이면 CloudShell 에서 실행. |
+| Actions 의 Configure AWS credentials 단계 실패 | repo Variable `AWS_DEPLOY_ROLE_ARN` 확인, main 브랜치에서 실행했는지 확인 (trust 가 main 고정). |
 
 ---
 

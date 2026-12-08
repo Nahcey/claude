@@ -15,17 +15,59 @@ require_cli() {
   [ "$missing" -eq 0 ] || exit 1
 }
 
+# AWS 자격증명 사전 점검. 실패 시 aws 원문 오류 + 원인별 안내 출력 후 종료.
+# (sts get-caller-identity 는 IAM 권한 없이도 호출 가능 → 순수 자격증명 검사)
+# 참고: 배포(GitHub Actions)는 OIDC 라 키가 없지만, 이 운영 스크립트는
+#       실행하는 기기의 자격증명을 쓴다. README "0-A. 자격증명" 참고.
+check_aws_auth() {
+  local err
+  if err=$(aws sts get-caller-identity --region "$AWS_REGION" --output text 2>&1 >/dev/null); then
+    return 0
+  fi
+  echo "AWS 자격증명 확인 실패:" >&2
+  printf '  %s\n' "$err" >&2
+  case "$err" in
+    *InvalidClientTokenId*|*SignatureDoesNotMatch*|*"security token included in the request is invalid"*)
+      echo "→ 저장된 액세스 키가 무효 (삭제·비활성화·오타). IAM 에서 운영용 키 재발급 후 aws configure," >&2
+      echo "  또는 AWS CloudShell 에서 실행. (README '0-A. 자격증명' 참고)" >&2 ;;
+    *ExpiredToken*)
+      echo "→ 임시 자격증명 만료. 다시 발급받을 것." >&2 ;;
+    *"Unable to locate credentials"*)
+      echo "→ 자격증명 미설정. aws configure 실행, 또는 AWS CloudShell 에서 실행." >&2 ;;
+    *"Could not connect"*|*"Connect timeout"*|*EndpointConnectionError*)
+      echo "→ 네트워크 연결 문제. 인터넷 연결 확인." >&2 ;;
+  esac
+  exit 1
+}
+
 # CloudFormation Output 값 한 개 조회
+_describe_output() {
+  aws cloudformation describe-stacks \
+    --stack-name "$STACK_NAME" \
+    --region "$AWS_REGION" \
+    --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" \
+    --output text
+}
+
 get_output() {
   local key="$1"
-  local val
-  val=$(aws cloudformation describe-stacks \
-          --stack-name "$STACK_NAME" \
-          --region "$AWS_REGION" \
-          --query "Stacks[0].Outputs[?OutputKey=='$key'].OutputValue" \
-          --output text 2>/dev/null || true)
+  local val err
+  # 성공 시 stderr 는 버림 (awscli 경고가 값에 섞이지 않도록)
+  if ! val=$(_describe_output "$key" 2>/dev/null); then
+    # 실패 시에만 재호출해 aws 원문 오류를 보여준다
+    err=$(_describe_output "$key" 2>&1 >/dev/null || true)
+    echo "스택 '$STACK_NAME' ($AWS_REGION) 조회 실패:" >&2
+    printf '  %s\n' "${err:-(오류 메시지 없음)}" >&2
+    case "$err" in
+      *"does not exist"*)
+        echo "→ 스택 이름/리전 확인. 다른 이름이면: STACK_NAME=<이름> bash scripts/..." >&2 ;;
+      *AccessDenied*|*"not authorized"*)
+        echo "→ 이 자격증명에 cloudformation:DescribeStacks 권한 없음 (README '0-A. 자격증명' 정책 참고)" >&2 ;;
+    esac
+    exit 1
+  fi
   if [ -z "$val" ] || [ "$val" = "None" ]; then
-    echo "스택 출력값을 찾을 수 없음: $key (스택 배포 여부 확인)" >&2
+    echo "스택 출력값 없음: $key (스택 '$STACK_NAME' 은 있으나 해당 Output 미정의 — infra/template.yaml Outputs 확인)" >&2
     exit 1
   fi
   printf '%s' "$val"
@@ -34,6 +76,7 @@ get_output() {
 # 자주 쓰는 출력값을 환경변수로 한 번에 로드
 load_outputs() {
   require_cli
+  check_aws_auth
   USER_POOL_ID="$(get_output UserPoolId)"
   CLIENT_ID="$(get_output ClientId)"
   TABLE_NAME="$(get_output TableName)"
