@@ -21,8 +21,8 @@ Pass 1: shortage(미배정 슬롯 수) 최소화.
 Pass 2: 배정 목표를 hard 제약으로 박고 순차 soft 최적화.
   3순위(soft): 인당 사용 요일 수 최소화 (요일 집중)
   4순위(soft): double 인원 주말 배정 최소화 (평일 우선)
-  5순위(soft): 페어링 선호 (신병+선임, 같은 그룹)
-두 목표를 가중합으로 뭉개지 않음; 반드시 순차 풀이.
+  5순위(soft): 페어링 선호 (신병 + A/B 그룹 선임, _pair_preference 참고)
+세 목표를 가중합으로 뭉개지 않음; 반드시 순차 풀이.
 """
 import json
 import random
